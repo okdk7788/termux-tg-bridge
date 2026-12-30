@@ -389,8 +389,9 @@ def _format_table_cards(
                 max_summary_width = max(max_summary_width, summary_w)
         use_compact = max_summary_width <= TELEGRAM_TABLE_COMPACT_MAX_WIDTH
 
-    out: list[str] = []
+    cards: list[list[str]] = []
     for row in rows:
+        card: list[str] = []
         title_raw = row[0] if row else ""
         title_html = _format_inline_md(title_raw, sentinel, inlines).replace("<b>", "").replace("</b>", "")
         if not title_html:
@@ -399,14 +400,14 @@ def _format_table_cards(
             val_raw = row[1]
             val_html = _format_inline_md(val_raw, sentinel, inlines)
             if _display_width(_plain_display_text(val_raw)) <= 36:
-                out.append(f"• <b>{title_html}</b>: {val_html}")
+                card.append(f"• <b>{title_html}</b>: {val_html}")
             else:
-                out.append(f"• <b>{title_html}</b>")
+                card.append(f"• <b>{title_html}</b>")
                 if val_html:
                     hdr = html.escape(plain_headers[1], quote=False)
-                    out.append(f"▸ {hdr}: {val_html}")
+                    card.append(f"▸ {hdr}: {val_html}")
         elif use_compact:
-            out.append(f"• <b>{title_html}</b>")
+            card.append(f"• <b>{title_html}</b>")
             parts: list[str] = []
             for col_idx in range(1, ncols):
                 val_raw = row[col_idx]
@@ -416,16 +417,24 @@ def _format_table_cards(
                 val_html = _format_inline_md(val_raw, sentinel, inlines)
                 parts.append(f"{hdr}: {val_html}")
             if parts:
-                out.append("▸ " + " · ".join(parts))
+                card.append("▸ " + " · ".join(parts))
         else:
-            out.append(f"• <b>{title_html}</b>")
+            card.append(f"• <b>{title_html}</b>")
             for col_idx in range(1, ncols):
                 val_raw = row[col_idx]
                 if not val_raw:
                     continue
                 hdr = html.escape(plain_headers[col_idx] or f"항목{col_idx + 1}", quote=False)
                 val_html = _format_inline_md(val_raw, sentinel, inlines)
-                out.append(f"▸ {hdr}: {val_html}")
+                card.append(f"▸ {hdr}: {val_html}")
+        cards.append(card)
+
+    add_blank = any(len(card) > 1 for card in cards)
+    out: list[str] = []
+    for idx, card in enumerate(cards):
+        if idx > 0 and add_blank:
+            out.append("")
+        out.extend(card)
     return out
 
 
@@ -1152,7 +1161,7 @@ class Bridge:
             cmd.extend(["--model", str(model)])
         if thinking:
             cmd.extend(["--thinking", str(thinking)])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
 
     def _run_turn(self, chat_id: int, prompt: str, pre_acquired: bool = False) -> None:
@@ -1709,3 +1718,4 @@ if __name__ == "__main__":
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | 마크다운 표를 전체 카드형(하위 줄 ▸ 표시·짧은 행 한 줄 압축)으로 통일
 # pi-edited: 2026-12-30 | DeepSeek V4.1 Flash (Pi) | tg_agy_bridge.py를 기반으로 Pi --print --mode json 세션 브릿지로 전환
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | send_text·edit_text에 disable_web_page_preview 추가(.json URL 미리보기 카드 방지)
+# gemini-edited: 2026-12-30 | Gemini Helium (High) | 카드형 표 여러 줄 항목 간 빈 줄 추가(agy와 동일) 및 _build_cmd()에 -- 구분자 추가

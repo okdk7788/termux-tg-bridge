@@ -1,5 +1,12 @@
 # DEVLOG
 
+## 2026-12-30 — `tg_pi_bridge` 표 카드 간격 통일 및 `-` 시작 프롬프트 방어
+<!-- gemini-edited: 2026-12-30 | Gemini Helium (High) | 이 항목 작성 -->
+
+- 무엇을: `tg_pi_bridge.py`의 `_format_table_cards()`에 여러 줄 항목 간 빈 줄 1개 추가 로직을 반영해 `tg_agy_bridge.py`와 동일하게 맞추고, `_build_cmd()`에 `--` 구분자(`cmd.extend(["--", prompt])`)를 추가했다.
+- 왜 이 방식인가: `tg_pi_bridge`는 초기 이식 시점의 표 카드 렌더러여서 여러 줄 항목이 붙어서 출력됐고, 프롬프트가 `-/new...`처럼 `-`로 시작하면 `pi` CLI가 옵션으로 오인해 `Error: Unknown option`을 내던 문제를 해결하기 위해서다.
+- 알려진 한계 / 개선 후보: `@`로 시작하는 일반 문장이 파일 참조로 해석될 가능성은 별도 테스트 후 필요 시 보완한다.
+
 ## 2026-12-30 — `send_text` · `edit_text` 링크 미리보기 비활성화
 <!-- gemini-edited: 2026-12-30 | Gemini Helium (High) | 이 항목 작성 -->
 
