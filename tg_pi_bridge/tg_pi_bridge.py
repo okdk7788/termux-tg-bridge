@@ -896,7 +896,10 @@ class TelegramClient:
     def send_text(self, chat_id: int, text: str) -> int | None:
         last_id: int | None = None
         for chunk in chunk_text(text):
-            resp = self.call("sendMessage", {"chat_id": chat_id, "text": chunk})
+            resp = self.call(
+                "sendMessage",
+                {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True},
+            )
             mid = (resp.get("result") or {}).get("message_id")
             if isinstance(mid, int):
                 last_id = mid
@@ -946,7 +949,16 @@ class TelegramClient:
     def edit_text(self, chat_id: int, message_id: int, text: str) -> None:
         safe = text if len(text) <= TELEGRAM_MAX_LEN else text[: TELEGRAM_MAX_LEN - 1] + "…"
         try:
-            self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": safe}, http_timeout=15)
+            self.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": safe,
+                    "disable_web_page_preview": True,
+                },
+                http_timeout=15,
+            )
         except Exception as e:
             if "message is not modified" in str(e).lower():
                 return
@@ -1696,3 +1708,4 @@ if __name__ == "__main__":
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | 마크다운 표 하이브리드(<pre> 고정폭/카드형 목록) 텔레그램 HTML 렌더링 추가
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | 마크다운 표를 전체 카드형(하위 줄 ▸ 표시·짧은 행 한 줄 압축)으로 통일
 # pi-edited: 2026-12-30 | DeepSeek V4.1 Flash (Pi) | tg_agy_bridge.py를 기반으로 Pi --print --mode json 세션 브릿지로 전환
+# gemini-edited: 2026-12-30 | Gemini Helium (High) | send_text·edit_text에 disable_web_page_preview 추가(.json URL 미리보기 카드 방지)

@@ -1,5 +1,12 @@
 # DEVLOG
 
+## 2026-12-30 — `send_text` · `edit_text` 링크 미리보기 비활성화
+<!-- gemini-edited: 2026-12-30 | Gemini Helium (High) | 이 항목 작성 -->
+
+- 무엇을: `tg_pi_bridge.py`와 `tg_agy_bridge.py`의 `send_text()` 및 `edit_text()`에 `"disable_web_page_preview": True`를 추가했다.
+- 왜 이 방식인가: 진행 메시지(`editMessageText`)에 찍힌 bash 명령어의 `.json` URL에 대해 텔레그램이 자동 링크 미리보기를 생성하며 붉은 `X .json` 카드를 표시하던 문제를 기존 `_send_markdown_chunk()`와 같은 옵션으로 막기 위해서다.
+- 알려진 한계 / 개선 후보: Bot API 7.0 이상 권장 형식인 `link_preview_options: {"is_disabled": True}`로 추후 일괄 전환 가능하다.
+
 ## 2026-12-30 — `tg_agy_bridge` · `tg_pi_bridge` 공개 저장소 초기 구성
 <!-- gemini-edited: 2026-12-30 | Gemini Helium (High) | 이 항목 작성 -->
 
