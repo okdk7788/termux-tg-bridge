@@ -1,0 +1,21 @@
+# Secrets and local configuration
+env
+.env
+.env.*
+*.env
+!env.example
+
+# Backups and runtime state
+*.bak
+*.bak-*
+*.log
+state.json
+watch.lock
+inbox/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# gemini-edited: 2026-12-30 | Gemini Helium (High) | 텔레그램 브리지 저장소용 .gitignore 작성
