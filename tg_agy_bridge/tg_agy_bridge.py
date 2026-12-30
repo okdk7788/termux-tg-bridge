@@ -12,13 +12,14 @@ Env file (default: ~/.config/tg_agy_bridge/env, chmod 600):
   AGY_MODEL=                  # optional default model
   AGY_EFFORT=                 # optional default effort (none|low|medium|high|xhigh|max)
   AGY_MODE=plan               # optional default mode (plan|accept-edits|auto)
-  AGY_TIMEOUT_SEC=300         # optional timeout per turn (seconds)
+  AGY_TIMEOUT_SEC=1200        # optional timeout per turn (seconds)
   AGY_SKIP_PERMISSIONS=false  # keep false unless explicitly wanted
 """
 
 from __future__ import annotations
 
 import datetime
+import fcntl
 import html
 import json
 import os
@@ -33,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_ENV_PATH = Path.home() / ".config" / "tg_agy_bridge" / "env"
 DEFAULT_STATE_PATH = Path.home() / ".local" / "state" / "tg_agy_bridge" / "state.json"
@@ -47,6 +48,13 @@ TELEGRAM_MD_CHUNK_LEN = 3200
 TELEGRAM_TABLE_COMPACT_MAX_WIDTH = 52
 MAX_TG_FILE_BYTES = 20 * 1024 * 1024
 MEDIA_GROUP_DEBOUNCE_SEC = 1.3
+DEFAULT_TIMEOUT_SEC = 1200
+TERMINATE_GRACE_SEC = 5.0
+SHUTDOWN_WAIT_SEC = 8.0
+REVIEW_STALE_SEC = 20.0
+REVIEW_POLL_SEC = 5.0
+REVIEW_MAX_DISPLAY = 3
+REVIEW_STATE_DIR_DEFAULT = Path.home() / ".local" / "state" / "tg_review"
 DEFAULT_ATTACHMENT_PROMPT = "첨부한 파일을 확인하고 핵심 내용을 정리해 주십시오."
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9가-힣ㄱ-ㅎㅏ-ㅣ._-]+")
 _SAFE_URL_RE = re.compile(r"^(?:https?://|tg://|mailto:)", re.IGNORECASE)
@@ -147,8 +155,176 @@ def _make_sentinel(text: str) -> str:
     return prefix
 
 
+def _is_fence_close(line: str, marker: str) -> bool:
+    stripped = line.strip()
+    return (
+        bool(marker)
+        and stripped.startswith(marker)
+        and stripped == marker[0] * len(stripped)
+        and len(stripped) >= len(marker)
+    )
+
+
+def _escape_table_cell(cell: str) -> str:
+    out: list[str] = []
+    in_code_ticks = 0
+    i = 0
+    n = len(cell)
+    while i < n:
+        ch = cell[i]
+        if ch == "`":
+            j = i
+            while j < n and cell[j] == "`":
+                j += 1
+            tick_len = j - i
+            if in_code_ticks == 0:
+                in_code_ticks = tick_len
+            elif tick_len == in_code_ticks:
+                in_code_ticks = 0
+            out.append(cell[i:j])
+            i = j
+            continue
+        if ch == "|" and in_code_ticks == 0:
+            out.append("\\|")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _format_table_row(cells: list[str]) -> str:
+    return "| " + " | ".join(_escape_table_cell(c) for c in cells) + " |"
+
+
+def _split_text_pieces(text: str, limit: int) -> list[str]:
+    if limit <= 0:
+        return [text] if text else [""]
+    if len(text) <= limit:
+        return [text]
+    pieces: list[str] = []
+    rest = text
+    while rest:
+        if len(rest) <= limit:
+            pieces.append(rest)
+            break
+        sp = rest.rfind(" ", 0, limit)
+        if sp >= limit // 2:
+            pieces.append(rest[:sp])
+            rest = rest[sp:].lstrip(" ")
+        else:
+            pieces.append(rest[:limit])
+            rest = rest[limit:]
+    return pieces or [""]
+
+
+def _split_oversized_table_row(row_cells: list[str], ncols: int, avail_len: int) -> list[str]:
+    norm = _normalize_table_row(row_cells, ncols)
+    full_line = _format_table_row(norm)
+    if len(full_line) <= avail_len:
+        return [full_line]
+
+    title = norm[0]
+    if ncols < 2:
+        return [_format_table_row([p]) for p in _split_text_pieces(title, max(1, (avail_len - 4) // 2))]
+
+    empty_tail = [""] * (ncols - 1)
+    base_len = len(_format_table_row([""] + empty_tail))
+    # 첫 칸은 나뉜 행마다 되풀이된다. 길면 전체는 앞에서 한 번만 내보내고 짧은 이름만 되풀이한다
+    # (그대로 되풀이하면 값 자리가 없어져 한 글자씩 수천 조각으로 쪼개진다).
+    extra_title_rows: list[str] = []
+    title_limit = max(1, (avail_len - base_len) // 4)
+    if len(_escape_table_cell(title)) > title_limit:
+        extra_title_rows = [
+            _format_table_row([tp] + empty_tail)
+            for tp in _split_text_pieces(title.replace("`", ""), max(1, (avail_len - base_len) // 2))
+        ]
+        title = title.replace("`", "").replace("|", "/")[: min(40, title_limit)].rstrip() + "…"
+
+    out_rows: list[str] = list(extra_title_rows)
+    cur_cells = [title] + list(empty_tail)
+    has_val = False
+
+    def flush_cur() -> None:
+        nonlocal cur_cells, has_val
+        if has_val:
+            out_rows.append(_format_table_row(cur_cells))
+            cur_cells = [title] + list(empty_tail)
+            has_val = False
+
+    for col_idx in range(1, ncols):
+        val = norm[col_idx]
+        if not val:
+            continue
+        candidate = list(cur_cells)
+        candidate[col_idx] = val
+        if len(_format_table_row(candidate)) <= avail_len:
+            cur_cells = candidate
+            has_val = True
+            continue
+        if has_val:
+            flush_cur()
+            candidate = list(cur_cells)
+            candidate[col_idx] = val
+            if len(_format_table_row(candidate)) <= avail_len:
+                cur_cells = candidate
+                has_val = True
+                continue
+        empty_row_len = len(_format_table_row([title] + empty_tail))
+        cell_limit = max(1, avail_len - empty_row_len)
+        # 인라인 코드가 중간에서 잘리면 백틱 짝이 깨져 뒤 칸 구분까지 흐트러지므로 잘리는 칸은 백틱을 뺀다.
+        piece_rest = val.replace("`", "")
+        while piece_rest:
+            take = min(len(piece_rest), cell_limit)
+            while take > 1:
+                row = [title] + list(empty_tail)
+                row[col_idx] = piece_rest[:take]
+                rendered_row = _format_table_row(row)
+                if len(rendered_row) <= avail_len:
+                    break
+                # `|`는 `\|`로 두 배가 되므로 넘친 길이의 절반씩 줄인다(한 번에 다 빼면 한 글자까지 떨어진다).
+                take = max(1, take - max(1, (len(rendered_row) - avail_len) // 2))
+            row = [title] + list(empty_tail)
+            row[col_idx] = piece_rest[:take]
+            out_rows.append(_format_table_row(row))
+            piece_rest = piece_rest[take:]
+
+    flush_cur()
+    if not out_rows:
+        out_rows.append(_format_table_row([title] + empty_tail))
+    return out_rows
+
+
+def _halve_table_chunk(raw: str) -> list[str] | None:
+    """본문 행이 둘 이상인 첫 표를 가운데 행에서 둘로 나눈다(머리글은 양쪽에 둔다). 없으면 None."""
+    lines = raw.split("\n")
+    fence = ""
+    for i in range(len(lines) - 1):
+        if fence:
+            if _is_fence_close(lines[i], fence):
+                fence = ""
+            continue
+        m_open = _FENCE_OPEN_RE.match(lines[i])
+        if m_open:
+            fence = m_open.group(1)
+            continue
+        header = _split_md_table_row(lines[i])
+        sep = _split_md_table_row(lines[i + 1])
+        aligns = _parse_table_alignments(sep) if sep is not None else None
+        if header is None or aligns is None or len(header) != len(aligns):
+            continue
+        end = i + 2
+        while end < len(lines) and lines[end].strip() and _split_md_table_row(lines[end]) is not None:
+            end += 1
+        if end - (i + 2) < 2:
+            continue
+        mid = i + 2 + (end - i - 2) // 2
+        return ["\n".join(lines[:mid]), "\n".join([lines[i], lines[i + 1], *lines[mid:]])]
+    return None
+
+
 def chunk_markdown(text: str, max_len: int = TELEGRAM_MD_CHUNK_LEN) -> list[str]:
-    """Split markdown on line boundaries while keeping fenced code blocks balanced."""
+    """Split markdown on line boundaries while keeping fenced code blocks and tables valid."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized:
         return ["(빈 응답)"]
@@ -156,73 +332,210 @@ def chunk_markdown(text: str, max_len: int = TELEGRAM_MD_CHUNK_LEN) -> list[str]
         return [normalized]
 
     lines = normalized.split("\n")
+    n = len(lines)
     chunks: list[str] = []
     cur: list[str] = []
     cur_len = 0
     in_fence = False
     fence_marker = ""
     fence_lang = ""
+    fence_has_body = False
+    fence_reopened = False
+    fence_open_idx = -1
 
-    def flush(close_fence: bool) -> None:
+    def set_cur(new_lines: list[str]) -> None:
         nonlocal cur, cur_len
-        if close_fence and fence_marker:
+        cur = new_lines
+        cur_len = sum(len(x) for x in cur) + max(0, len(cur) - 1)
+
+    def flush_plain() -> None:
+        nonlocal cur, cur_len
+        if cur:
+            chunk = "\n".join(cur)
+            if chunk:
+                chunks.append(chunk)
+        cur = []
+        cur_len = 0
+
+    def flush_fence_chunk(reopen_after: bool) -> None:
+        nonlocal cur, cur_len, fence_has_body, fence_reopened, fence_open_idx
+        if not fence_has_body:
+            prefix = cur[:fence_open_idx] if fence_open_idx >= 0 else []
+            set_cur(prefix)
+            flush_plain()
+            if reopen_after and fence_marker:
+                reopen = f"{fence_marker}{fence_lang}"
+                set_cur([reopen])
+                fence_open_idx = 0
+                fence_has_body = False
+                fence_reopened = True
+            return
+        if fence_marker:
             cur.append(fence_marker)
         chunk = "\n".join(cur)
         if chunk:
             chunks.append(chunk)
         cur = []
         cur_len = 0
+        if reopen_after and fence_marker:
+            reopen = f"{fence_marker}{fence_lang}"
+            set_cur([reopen])
+            fence_open_idx = 0
+            fence_has_body = False
+            fence_reopened = True
 
-    for line in lines:
-        add_len = len(line) + (1 if cur else 0)
-        reserve = (len(fence_marker) + 1) if in_fence else 0
-        if cur and (cur_len + add_len + reserve) > max_len:
-            flush(close_fence=in_fence)
-            if in_fence and fence_marker:
-                reopen = f"{fence_marker}{fence_lang}"
-                cur.append(reopen)
-                cur_len = len(reopen)
-
-        if len(line) + reserve > max_len and not cur:
-            # Single line longer than max_len: split conservatively on spaces when possible.
-            rest = line
-            while rest:
-                limit = max(1, max_len - reserve - (len(fence_marker) + 1 if in_fence else 0))
-                if len(rest) <= limit:
-                    cur.append(rest)
-                    cur_len = len(rest)
-                    rest = ""
-                    break
-                sp = rest.rfind(" ", 0, limit)
-                cut = sp if sp >= limit // 2 else limit
-                cur.append(rest[:cut])
-                cur_len = len(rest[:cut])
-                flush(close_fence=in_fence)
-                if in_fence and fence_marker:
-                    reopen = f"{fence_marker}{fence_lang}"
-                    cur.append(reopen)
-                    cur_len = len(reopen)
-                rest = rest[cut:].lstrip(" ") if sp >= limit // 2 else rest[cut:]
-            continue
-
+    def append_line(line: str) -> None:
+        nonlocal cur_len
         cur.append(line)
         cur_len += len(line) + (1 if len(cur) > 1 else 0)
 
-        if not in_fence:
-            m = _FENCE_OPEN_RE.match(line)
-            if m:
-                in_fence = True
-                fence_marker = m.group(1)
-                fence_lang = m.group(2)
-        else:
-            stripped = line.strip()
-            if stripped.startswith(fence_marker) and stripped == fence_marker[0] * len(stripped) and len(stripped) >= len(fence_marker):
+    i = 0
+    while i < n:
+        line = lines[i]
+
+        if in_fence:
+            if _is_fence_close(line, fence_marker):
+                if not fence_has_body and fence_reopened:
+                    prefix = cur[:fence_open_idx] if fence_open_idx >= 0 else []
+                    set_cur(prefix)
+                else:
+                    append_line(line)
                 in_fence = False
                 fence_marker = ""
                 fence_lang = ""
+                fence_has_body = False
+                fence_reopened = False
+                fence_open_idx = -1
+                i += 1
+                continue
+
+            reserve = len(fence_marker) + 1
+            add_len = len(line) + (1 if cur else 0)
+            if cur and (cur_len + add_len + reserve) > max_len:
+                if fence_has_body or fence_open_idx > 0:
+                    flush_fence_chunk(reopen_after=True)
+
+            add_len = len(line) + (1 if cur else 0)
+            if (cur_len + add_len + reserve) <= max_len:
+                append_line(line)
+                fence_has_body = True
+                i += 1
+                continue
+
+            rest = line
+            while rest:
+                sep_len = 1 if cur else 0
+                limit = max(1, max_len - cur_len - sep_len - reserve)
+                if len(rest) <= limit:
+                    append_line(rest)
+                    fence_has_body = True
+                    rest = ""
+                    break
+                piece = rest[:limit]
+                rest = rest[limit:]
+                append_line(piece)
+                fence_has_body = True
+                flush_fence_chunk(reopen_after=True)
+            i += 1
+            continue
+
+        m_open = _FENCE_OPEN_RE.match(line)
+        if m_open:
+            add_len = len(line) + (1 if cur else 0)
+            if cur and (cur_len + add_len) > max_len:
+                flush_plain()
+            fence_open_idx = len(cur)
+            append_line(line)
+            in_fence = True
+            fence_marker = m_open.group(1)
+            fence_lang = m_open.group(2)
+            fence_has_body = False
+            fence_reopened = False
+            i += 1
+            continue
+
+        if i + 1 < n and not _FENCE_OPEN_RE.match(lines[i + 1]):
+            hdr_cells = _split_md_table_row(line)
+            sep_cells = _split_md_table_row(lines[i + 1])
+            aligns = _parse_table_alignments(sep_cells) if sep_cells is not None else None
+            # 머리글만으로 조각의 절반을 넘으면 행마다 되풀이할 수 없다 — 표로 나누지 않고 일반 줄로 보낸다.
+            header_fits = len(line) + len(lines[i + 1]) + 1 <= max_len // 2
+            if header_fits and hdr_cells is not None and aligns is not None and len(hdr_cells) == len(aligns):
+                ncols = len(hdr_cells)
+                hdr_line = line
+                sep_line = lines[i + 1]
+                raw_body_rows: list[tuple[str, list[str]]] = []
+                j = i + 2
+                while j < n:
+                    nxt = lines[j]
+                    if not nxt.strip() or _FENCE_OPEN_RE.match(nxt):
+                        break
+                    if _HEADING_RE.match(nxt) or _HR_RE.match(nxt) or _QUOTE_RE.match(nxt):
+                        break
+                    row_cells = _split_md_table_row(nxt)
+                    if row_cells is None:
+                        break
+                    raw_body_rows.append((nxt, _normalize_table_row(row_cells, ncols)))
+                    j += 1
+
+                header_block = f"{hdr_line}\n{sep_line}"
+                avail_row_len = max(16, max_len - len(header_block) - 1)
+                expanded_rows: list[str] = []
+                for orig_line, norm_cells in raw_body_rows:
+                    if len(orig_line) <= avail_row_len:
+                        expanded_rows.append(orig_line)
+                    else:
+                        expanded_rows.extend(_split_oversized_table_row(norm_cells, ncols, avail_row_len))
+
+                if not expanded_rows:
+                    add_len = len(header_block) + (1 if cur else 0)
+                    if cur and (cur_len + add_len) > max_len:
+                        flush_plain()
+                    append_line(hdr_line)
+                    append_line(sep_line)
+                    i = j
+                    continue
+
+                first_row = expanded_rows[0]
+                first_unit_len = len(header_block) + 1 + len(first_row)
+                if cur and (cur_len + 1 + first_unit_len) > max_len:
+                    flush_plain()
+                append_line(hdr_line)
+                append_line(sep_line)
+                append_line(first_row)
+                for row_line in expanded_rows[1:]:
+                    if (cur_len + 1 + len(row_line)) > max_len:
+                        flush_plain()
+                        append_line(hdr_line)
+                        append_line(sep_line)
+                    append_line(row_line)
+                i = j
+                continue
+
+        add_len = len(line) + (1 if cur else 0)
+        if cur and (cur_len + add_len) > max_len:
+            flush_plain()
+
+        if len(line) > max_len:
+            rest = line
+            while rest:
+                if len(rest) <= max_len:
+                    append_line(rest)
+                    break
+                sp = rest.rfind(" ", 0, max_len)
+                cut = sp if sp >= max_len // 2 else max_len
+                append_line(rest[:cut])
+                flush_plain()
+                rest = rest[cut:].lstrip(" ") if sp >= max_len // 2 else rest[cut:]
+        else:
+            append_line(line)
+        i += 1
 
     if cur:
-        flush(close_fence=in_fence)
+        if in_fence:
+            flush_fence_chunk(reopen_after=False)
+        else:
+            flush_plain()
     return chunks or ["(빈 응답)"]
 
 
@@ -776,6 +1089,280 @@ def extract_agy_response(stdout: str) -> tuple[str, str | None]:
     return format_result_dict(parsed)
 
 
+class _CancelledError(Exception):
+    """Internal signal raised when an active turn is cancelled mid-download."""
+
+
+class TelegramRateLimitError(RuntimeError):
+    """Raised when Telegram returns HTTP 429 Too Many Requests."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(err: BaseException) -> float | None:
+    ra_attr = getattr(err, "retry_after", None)
+    if isinstance(ra_attr, (int, float)) and not isinstance(ra_attr, bool) and ra_attr >= 0:
+        return float(ra_attr)
+    msg = str(err)
+    if "429" not in msg and "too many requests" not in msg.lower():
+        return None
+    m = re.search(r"retry[_ ]after[\"']?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", msg, re.IGNORECASE)
+    if m:
+        return float(m.group(1))
+    return 1.0
+
+
+def _read_proc_info(pid: int) -> tuple[str, int, int] | None:
+    """Return (state, ppid, starttime) from /proc/<pid>/stat or None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return fields[0], int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _get_pid_start(pid: int) -> int | None:
+    info = _read_proc_info(pid)
+    return info[2] if info is not None else None
+
+
+def _is_pid_alive(pid: int, expected_start: int | None = None) -> bool:
+    info = _read_proc_info(pid)
+    if info is None or info[0] == "Z":
+        return False
+    if expected_start is not None and info[2] != expected_start:
+        return False
+    return True
+
+
+def _collect_descendant_identities(root_pid: int) -> list[tuple[int, int]]:
+    children_map: dict[int, list[tuple[int, int]]] = {}
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        info = _read_proc_info(pid)
+        if info is None or info[0] == "Z":
+            continue
+        children_map.setdefault(info[1], []).append((pid, info[2]))
+
+    result: list[tuple[int, int]] = []
+    visited = {root_pid}
+    stack = [root_pid]
+    while stack:
+        cur_pid = stack.pop()
+        for child_pid, child_start in children_map.get(cur_pid, ()):
+            if child_pid in visited:
+                continue
+            visited.add(child_pid)
+            result.append((child_pid, child_start))
+            stack.append(child_pid)
+    return result
+
+
+def _signal_pid_if_matches(pid: int, expected_start: int | None, sig: int) -> None:
+    if expected_start is not None and _get_pid_start(pid) != expected_start:
+        return
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _signal_pgrp(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _format_ko_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}초"
+    mins, secs = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}분 {secs}초"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}시간 {mins}분 {secs}초"
+
+
+def _read_matching_reviews(
+    root_pid: int,
+    root_start: int | None,
+    state_dir: Path,
+    limit: int | None = REVIEW_MAX_DISPLAY,
+) -> list[dict[str, Any]]:
+    if root_start is None or not state_dir.is_dir():
+        return []
+    matches: list[dict[str, Any]] = []
+    try:
+        entries = list(state_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.suffix != ".json" or not entry.is_file():
+            continue
+        try:
+            rec = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("v") != 1:
+            continue
+        state = rec.get("state")
+        if state not in ("reviewing", "writing", "done", "failed"):
+            continue
+        ancestors = rec.get("ancestors")
+        if not isinstance(ancestors, list):
+            continue
+        matched = False
+        for anc in ancestors:
+            if (
+                isinstance(anc, list)
+                and len(anc) == 2
+                and not isinstance(anc[0], bool)
+                and not isinstance(anc[1], bool)
+                and anc[0] == root_pid
+                and anc[1] == root_start
+            ):
+                matched = True
+                break
+        if not matched:
+            continue
+        matches.append(rec)
+
+    def sort_key(r: dict[str, Any]) -> float:
+        sa = r.get("started_at")
+        return float(sa) if isinstance(sa, (int, float)) and not isinstance(sa, bool) else 0.0
+
+    matches.sort(key=sort_key, reverse=True)
+    if limit is not None:
+        matches = matches[:limit]
+    matches.reverse()
+    return matches
+
+
+def _find_matching_review_pids(
+    root_pid: int,
+    root_start: int | None,
+    state_dir: Path,
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for rec in _read_matching_reviews(root_pid, root_start, state_dir, limit=None):
+        pid = rec.get("pid")
+        pid_start = rec.get("pid_start")
+        if (
+            isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and isinstance(pid_start, int)
+            and not isinstance(pid_start, bool)
+        ):
+            if _is_pid_alive(pid, pid_start):
+                out.append((pid, pid_start))
+    return out
+
+
+def _format_review_line(
+    rec: dict[str, Any],
+    now_epoch: float,
+    stale_sec: float = REVIEW_STALE_SEC,
+    turn_ended: bool = False,
+    token: str = "",
+) -> str:
+    state = rec.get("state")
+    label = str(rec.get("label") or "리뷰어").strip() or "리뷰어"
+    started_at = rec.get("started_at")
+    start_ts = float(started_at) if isinstance(started_at, (int, float)) and not isinstance(started_at, bool) else now_epoch
+    finished_at = rec.get("finished_at")
+    end_ts = float(finished_at) if isinstance(finished_at, (int, float)) and not isinstance(finished_at, bool) else now_epoch
+    if state in ("done", "failed"):
+        dur = _format_ko_duration(end_ts - start_ts)
+    else:
+        dur = _format_ko_duration(now_epoch - start_ts)
+
+    if state in ("reviewing", "writing"):
+        if turn_ended:
+            return "❌ 리뷰 결과를 받지 못한 채 턴 종료"
+        hb = rec.get("heartbeat")
+        hb_ts = float(hb) if isinstance(hb, (int, float)) and not isinstance(hb, bool) else start_ts
+        if (now_epoch - hb_ts) > stale_sec:
+            return f"⚠️ 리뷰어 응답 없음 — {label} ({dur})"
+        if state == "writing":
+            verdict = rec.get("verdict")
+            if isinstance(verdict, str) and verdict.strip():
+                return f"✍️ 리뷰어({label}) 작성 중 — 판정: {verdict.strip()} ({dur})"
+            return f"✍️ 리뷰어({label}) 작성 중 — {dur}"
+        return f"🔍 리뷰어({label}) 검토 중 — {dur}"
+
+    if state == "done":
+        defects = rec.get("defects")
+        if isinstance(defects, int) and not isinstance(defects, bool):
+            return f"✅ 리뷰어 완료 — {dur}, 결함 {defects}건"
+        verdict = rec.get("verdict")
+        if isinstance(verdict, str) and verdict.strip():
+            return f"✅ 리뷰어 완료 — {dur}, 판정: {verdict.strip()}"
+        return f"✅ 리뷰어 완료 — {dur}"
+
+    if state == "failed":
+        err = rec.get("error")
+        if isinstance(err, str) and err.strip():
+            clean_err = _short(redact(err.strip(), token), 120)
+            return f"❌ 리뷰어 실패 — {clean_err}"
+        return "❌ 리뷰어 실패"
+
+    return ""
+
+
+_AGY_FAILED_STATUSES = ("ERROR", "FAILED", "CANCELLED", "DEADLINE_EXCEEDED")
+
+
+def _extract_agy_result_error(result_dict: dict[str, Any] | None) -> str:
+    if not isinstance(result_dict, dict):
+        return ""
+    res_status = result_dict.get("status")
+    res_err = result_dict.get("error")
+    err_str = ""
+    if isinstance(res_err, str):
+        err_str = res_err.strip()
+    elif isinstance(res_err, (dict, list)):
+        err_str = json.dumps(res_err, ensure_ascii=False) if res_err else ""
+    elif res_err is not None and res_err is not False:
+        err_str = str(res_err).strip()
+    if err_str:
+        return err_str
+    if res_status in _AGY_FAILED_STATUSES:
+        return f"status={res_status}"
+    return ""
+
+
 def render_progress_text(
     header: str,
     steps: list[dict[str, Any]],
@@ -783,6 +1370,7 @@ def render_progress_text(
     writing: bool = False,
     preview: str = "",
     max_steps: int = 8,
+    review_lines: list[str] | None = None,
 ) -> str:
     lines = [f"{header} ({elapsed:.1f}초)"]
     hidden = max(0, len(steps) - max_steps)
@@ -792,6 +1380,8 @@ def render_progress_text(
         icon = "✓" if s.get("done") else "…"
         dur = f" ({s['dur']:.1f}s)" if s.get("done") and s.get("dur") is not None else ""
         lines.append(f"{icon} {s['label']}{dur}")
+    if review_lines:
+        lines.extend(review_lines)
     if writing:
         lines.append("✍️ 답변 작성 중...")
         if preview.strip():
@@ -808,9 +1398,15 @@ def load_config(env_path: Path) -> dict[str, Any]:
     file_env = parse_env_file(env_path)
 
     def get(key: str, default: str = "") -> str:
+        if key in file_env:
+            return file_env[key]
         if key in os.environ and os.environ[key] != "":
             return os.environ[key]
-        return file_env.get(key, default)
+        return default
+
+    def get_nonempty(key: str, default: str) -> str:
+        val = get(key, default).strip()
+        return val if val else default
 
     token = get("TG_BOT_TOKEN").strip()
     if not token or token == "YOUR_BOT_TOKEN_HERE":
@@ -820,14 +1416,14 @@ def load_config(env_path: Path) -> dict[str, Any]:
 
     allowed_ids = parse_allowed_ids(get("ALLOWED_USER_IDS"))
 
-    node_bin = get("NODE_BIN", DEFAULT_NODE_BIN)
-    agy_bin = get("AGY_BIN", DEFAULT_AGY_BIN)
+    node_bin = get_nonempty("NODE_BIN", DEFAULT_NODE_BIN)
+    agy_bin = get_nonempty("AGY_BIN", DEFAULT_AGY_BIN)
     if not os.path.isfile(node_bin):
         raise ValueError(f"NODE_BIN not found: {node_bin}")
     if not os.path.isfile(agy_bin):
         raise ValueError(f"AGY_BIN not found: {agy_bin}")
 
-    workdir = get("AGY_WORKDIR", str(Path.home()))
+    workdir = get_nonempty("AGY_WORKDIR", str(Path.home()))
     if not os.path.isdir(workdir):
         raise ValueError(f"AGY_WORKDIR not found: {workdir}")
 
@@ -839,11 +1435,12 @@ def load_config(env_path: Path) -> dict[str, Any]:
     if mode and mode not in VALID_MODES:
         raise ValueError(f"Invalid AGY_MODE: {mode!r}")
 
-    timeout_sec = int(get("AGY_TIMEOUT_SEC", "300"))
+    timeout_sec = int(get_nonempty("AGY_TIMEOUT_SEC", str(DEFAULT_TIMEOUT_SEC)))
     if timeout_sec < 10 or timeout_sec > 3600:
         raise ValueError("AGY_TIMEOUT_SEC must be between 10 and 3600")
 
-    state_path = Path(get("STATE_PATH", str(DEFAULT_STATE_PATH)))
+    state_path = Path(get_nonempty("STATE_PATH", str(DEFAULT_STATE_PATH)))
+    review_state_dir = Path(get_nonempty("TG_REVIEW_STATE_DIR", str(REVIEW_STATE_DIR_DEFAULT)))
 
     return {
         "token": token,
@@ -857,6 +1454,7 @@ def load_config(env_path: Path) -> dict[str, Any]:
         "timeout_sec": timeout_sec,
         "skip_permissions": parse_bool(get("AGY_SKIP_PERMISSIONS", "false"), default=False),
         "state_path": state_path,
+        "review_state_dir": review_state_dir,
     }
 
 
@@ -878,15 +1476,47 @@ class TelegramClient:
             with urllib.request.urlopen(req, timeout=http_timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(redact(f"Telegram HTTP {e.code} on {method}: {detail}", self._token)) from None
+            raw_detail = e.read().decode("utf-8", errors="replace")
+            if e.code == 429:
+                retry_after = 1.0
+                try:
+                    parsed_err = json.loads(raw_detail)
+                    ra = (parsed_err.get("parameters") or {}).get("retry_after")
+                    if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra >= 0:
+                        retry_after = float(ra)
+                except Exception:
+                    m_ra = re.search(r"retry[_ ]after[\"']?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", raw_detail, re.IGNORECASE)
+                    if m_ra:
+                        retry_after = float(m_ra.group(1))
+                raise TelegramRateLimitError(
+                    redact(f"Telegram HTTP 429 on {method}: {raw_detail[:300]}", self._token),
+                    retry_after=retry_after,
+                ) from None
+            raise RuntimeError(redact(f"Telegram HTTP {e.code} on {method}: {raw_detail[:300]}", self._token)) from None
         except Exception as e:
             raise RuntimeError(redact(f"Telegram error on {method}: {e}", self._token)) from None
+
+    def _call_with_429_retry(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        http_timeout: int = 45,
+        max_retries: int = 3,
+    ) -> dict[str, Any]:
+        for attempt in range(max_retries + 1):
+            try:
+                return self.call(method, payload, http_timeout=http_timeout)
+            except Exception as e:
+                ra = _parse_retry_after(e)
+                if ra is None or attempt >= max_retries:
+                    raise
+                time.sleep(min(max(ra, 0.0), 60.0))
+        raise RuntimeError("unreachable")
 
     def send_text(self, chat_id: int, text: str) -> int | None:
         last_id: int | None = None
         for chunk in chunk_text(text):
-            resp = self.call(
+            resp = self._call_with_429_retry(
                 "sendMessage",
                 {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True},
             )
@@ -898,9 +1528,13 @@ class TelegramClient:
     def _send_markdown_chunk(self, chat_id: int, raw_chunk: str, depth: int = 0) -> int | None:
         rendered = markdown_to_telegram_html(raw_chunk)
         if len(rendered) > TELEGRAM_HTML_MAX_LEN:
-            if depth < 3 and len(raw_chunk) > 200:
+            # 열 제목은 카드마다 되풀이되어 HTML이 원문보다 훨씬 길어진다 — 글자 수가 아니라 행 수를 줄인다.
+            subs = _halve_table_chunk(raw_chunk) if depth < 8 else None
+            if subs is None and depth < 3 and len(raw_chunk) > 200:
+                subs = chunk_markdown(raw_chunk, max_len=max(200, len(raw_chunk) // 2))
+            if subs is not None:
                 last_id: int | None = None
-                for sub in chunk_markdown(raw_chunk, max_len=max(200, len(raw_chunk) // 2)):
+                for sub in subs:
                     mid = self._send_markdown_chunk(chat_id, sub, depth + 1)
                     if mid is not None:
                         last_id = mid
@@ -908,7 +1542,7 @@ class TelegramClient:
             return self.send_text(chat_id, raw_chunk)
 
         try:
-            resp = self.call(
+            resp = self._call_with_429_retry(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
@@ -936,7 +1570,7 @@ class TelegramClient:
                 last_id = mid
         return last_id
 
-    def edit_text(self, chat_id: int, message_id: int, text: str) -> None:
+    def edit_text(self, chat_id: int, message_id: int, text: str) -> float | None:
         safe = text if len(text) <= TELEGRAM_MAX_LEN else text[: TELEGRAM_MAX_LEN - 1] + "…"
         try:
             self.call(
@@ -949,10 +1583,16 @@ class TelegramClient:
                 },
                 http_timeout=15,
             )
+            return None
         except Exception as e:
             if "message is not modified" in str(e).lower():
-                return
+                return None
+            ra = _parse_retry_after(e)
+            if ra is not None:
+                print(redact(f"[warn] editMessageText rate-limited (retry_after={ra}): {e}", self._token), file=sys.stderr, flush=True)
+                return ra
             print(redact(f"[warn] editMessageText failed: {e}", self._token), file=sys.stderr, flush=True)
+            return None
 
     def send_typing(self, chat_id: int) -> None:
         try:
@@ -968,12 +1608,17 @@ class TelegramClient:
         preferred_name: str,
         default_ext: str = "",
         expected_size: int | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[Path, int]:
         """Download a Telegram file (<=20MB) safely into dest_dir with mode 0600."""
+        if cancel_check is not None and cancel_check():
+            raise _CancelledError("cancelled before download")
         if isinstance(expected_size, int) and expected_size > MAX_TG_FILE_BYTES:
             raise ValueError(f"파일 크기가 Telegram Bot API 제한(20MB)을 초과했습니다 ({expected_size:,} B).")
 
         info = self.call("getFile", {"file_id": file_id}, http_timeout=30)
+        if cancel_check is not None and cancel_check():
+            raise _CancelledError("cancelled after getFile")
         result = info.get("result") or {}
         remote_path = result.get("file_path")
         api_size = result.get("file_size")
@@ -1022,6 +1667,8 @@ class TelegramClient:
             req = urllib.request.Request(url, method="GET")
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
                 while True:
+                    if cancel_check is not None and cancel_check():
+                        raise _CancelledError("cancelled during download")
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -1032,7 +1679,7 @@ class TelegramClient:
             os.chmod(tmp, 0o600)
             os.replace(tmp, target)
             return target, total
-        except ValueError:
+        except (_CancelledError, ValueError):
             try:
                 if tmp.exists():
                     tmp.unlink()
@@ -1056,12 +1703,30 @@ class Bridge:
         self.lock = threading.Lock()
         self.state = self._load_state()
         self.active_proc: subprocess.Popen[str] | None = None
+        self.active_proc_start: int | None = None
         self.active_preparing = False
         self.active_cancelled = False
+        self.session_epoch = 0
+        self.turn_epoch: int | None = None  # 요청을 받은 시점의 session_epoch
         self.running = True
         self.worker: threading.Thread | None = None
         self.inbox_dir = self.state_path.parent / "inbox"
         self._media_groups: dict[str, dict[str, Any]] = {}
+        self.terminate_grace_sec = TERMINATE_GRACE_SEC
+        self.shutdown_wait_sec = SHUTDOWN_WAIT_SEC
+        self.review_poll_sec = REVIEW_POLL_SEC
+        self.review_stale_sec = REVIEW_STALE_SEC
+        self.media_group_debounce_sec = MEDIA_GROUP_DEBOUNCE_SEC
+        self.watchdog_grace_sec = 15.0
+        self.exit_drain_sec = 5.0
+        self._aux_procs: set[subprocess.Popen[str]] = set()
+        self.edit_min_interval_sec = 1.2
+        raw_rdir = cfg.get("review_state_dir")
+        if raw_rdir:
+            self.review_state_dir = Path(raw_rdir)
+        else:
+            env_rdir = os.environ.get("TG_REVIEW_STATE_DIR", "").strip()
+            self.review_state_dir = Path(env_rdir) if env_rdir else REVIEW_STATE_DIR_DEFAULT
 
     def _load_state(self) -> dict[str, Any]:
         defaults = {
@@ -1088,44 +1753,161 @@ class Bridge:
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.state_path)
 
-    def _stop_active(self) -> bool:
+    def _is_cancelled(self) -> bool:
         with self.lock:
-            proc = self.active_proc
-            if proc is None or proc.poll() is not None:
-                return False
-            self.active_cancelled = True
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except Exception:
+            return self.active_cancelled
+
+    def _terminate(
+        self,
+        proc: subprocess.Popen[str],
+        root_start: int | None = None,
+        grace_sec: float | None = None,
+    ) -> None:
+        grace = self.terminate_grace_sec if grace_sec is None else grace_sec
+        tracked: dict[int, int] = {}
+        for dpid, dstart in _collect_descendant_identities(proc.pid):
+            tracked[dpid] = dstart
+        for rpid, rstart in _find_matching_review_pids(proc.pid, root_start, self.review_state_dir):
+            tracked[rpid] = rstart
+
+        # 1) SIGTERM process group, descendants, and matching detached reviews.
+        _signal_pgrp(proc.pid, signal.SIGTERM)
+        for pid, pstart in list(tracked.items()):
+            _signal_pid_if_matches(pid, pstart, signal.SIGTERM)
+        if proc.poll() is None:
             try:
                 proc.terminate()
             except Exception:
                 pass
-        return True
+
+        # 2) Wait up to grace_sec for everything to exit.
+        deadline = time.monotonic() + max(0.0, grace)
+        while time.monotonic() < deadline:
+            proc_done = proc.poll() is not None
+            pgrp_up = _pgrp_alive(proc.pid)
+            any_tracked = any(_is_pid_alive(pid, pstart) for pid, pstart in tracked.items())
+            if proc_done and not pgrp_up and not any_tracked:
+                return
+            time.sleep(0.05)
+
+        # 3) Re-scan in case new descendants/reviews appeared, then SIGKILL.
+        for dpid, dstart in _collect_descendant_identities(proc.pid):
+            tracked[dpid] = dstart
+        for rpid, rstart in _find_matching_review_pids(proc.pid, root_start, self.review_state_dir):
+            tracked[rpid] = rstart
+
+        _signal_pgrp(proc.pid, signal.SIGKILL)
+        for pid, pstart in list(tracked.items()):
+            _signal_pid_if_matches(pid, pstart, signal.SIGKILL)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+    def _reap_unfinished_reviews(self, root_pid: int, root_start: int | None) -> None:
+        """턴이 끝났는데 남은 리뷰를 정리한다.
+
+        CLI는 끝날 때 도구로 띄운 리뷰 명령을 KILL하기도 한다. 그러면 리뷰 명령이 제 자식(agy)을 정리하지
+        못해 결과를 받을 곳 없는 리뷰가 계속 돈다(실측).
+        """
+        recs = [
+            r
+            for r in _read_matching_reviews(root_pid, root_start, self.review_state_dir, limit=None)
+            if r.get("state") in ("reviewing", "writing")
+        ]
+        pairs: list[tuple[int, int]] = []
+        for key in ("self", "child"):
+            for r in recs:
+                pair = [r.get("pid"), r.get("pid_start")] if key == "self" else r.get("child")
+                if isinstance(pair, list) and len(pair) == 2 and all(type(v) is int and v > 1 for v in pair):
+                    if pair[0] != os.getpid() and _is_pid_alive(pair[0], pair[1]):
+                        pairs.append((pair[0], pair[1]))
+        if not pairs:
+            return
+        for sig, wait_sec in ((signal.SIGTERM, self.terminate_grace_sec), (signal.SIGKILL, 1.0)):
+            for pid, start in pairs:
+                if _is_pid_alive(pid, start):
+                    # agy는 제 프로세스 그룹의 우두머리로 뜬다 — 그룹째 끝내야 손자까지 끝난다.
+                    try:
+                        own_group = os.getpgid(pid) == pid
+                    except OSError:
+                        own_group = False
+                    if own_group:
+                        _signal_pgrp(pid, sig)
+                    else:
+                        _signal_pid_if_matches(pid, start, sig)
+            deadline = time.monotonic() + wait_sec
+            while time.monotonic() < deadline:
+                if not any(_is_pid_alive(pid, start) for pid, start in pairs):
+                    return
+                time.sleep(0.05)
+
+    def _stop_active(self, sync: bool = False) -> bool:
+        cancelled_something = False
+        timers_to_cancel: list[threading.Timer] = []
+        proc: subprocess.Popen[str] | None = None
+        proc_start: int | None = None
+        with self.lock:
+            if self._media_groups:
+                for grp in self._media_groups.values():
+                    t = grp.get("timer")
+                    if t is not None:
+                        timers_to_cancel.append(t)
+                self._media_groups.clear()
+                cancelled_something = True
+            if self.active_preparing:
+                self.active_cancelled = True
+                cancelled_something = True
+            if self.active_proc is not None:
+                proc = self.active_proc
+                proc_start = self.active_proc_start
+                self.active_cancelled = True
+                cancelled_something = True
+        for t in timers_to_cancel:
+            t.cancel()
+        if proc is not None:
+            if sync:
+                self._terminate(proc, root_start=proc_start)
+            else:
+                threading.Thread(
+                    target=self._terminate,
+                    args=(proc, proc_start),
+                    daemon=True,
+                ).start()
+        return cancelled_something
 
     def _is_busy(self) -> bool:
         with self.lock:
-            return self.active_preparing or (self.active_proc is not None and self.active_proc.poll() is None)
+            return self.active_preparing or self.active_proc is not None
 
     def _try_acquire_turn(self) -> bool:
         with self.lock:
-            if self.active_preparing or (self.active_proc is not None and self.active_proc.poll() is None):
+            if self.active_preparing or self.active_proc is not None:
                 return False
             self.active_preparing = True
             self.active_cancelled = False
+            self.turn_epoch = self.session_epoch
             return True
 
     def _release_turn(self) -> None:
         with self.lock:
             self.active_preparing = False
             self.active_proc = None
+            self.active_proc_start = None
             self.active_cancelled = False
+            self.turn_epoch = None
 
-    def _build_cmd(self, prompt: str) -> list[str]:
+    def _build_cmd_with_epoch(self, prompt: str) -> tuple[list[str], int]:
         with self.lock:
-            conv_id = self.state.get("conversation_id")
+            epoch = self.session_epoch if self.turn_epoch is None else self.turn_epoch
+            # 준비 중에 /new가 들어왔으면 이 요청은 어느 대화에도 이어 붙이지 않는다.
+            detached = epoch != self.session_epoch
+            conv_id = None if detached else self.state.get("conversation_id")
             model = self.state.get("model") or ""
             effort = self.state.get("effort") or ""
             mode = self.state.get("mode") or ""
@@ -1149,13 +1931,17 @@ class Bridge:
             cmd.extend(["--mode", str(mode)])
         if self.cfg["skip_permissions"]:
             cmd.append("--dangerously-skip-permissions")
-        return cmd
+        return cmd, epoch
+
+    def _build_cmd(self, prompt: str) -> list[str]:
+        return self._build_cmd_with_epoch(prompt)[0]
 
     def _run_turn(self, chat_id: int, prompt: str, pre_acquired: bool = False) -> None:
         if not pre_acquired and not self._try_acquire_turn():
             self.tg.send_text(chat_id, "이전 요청을 처리 중입니다. 완료 후 다시 보내거나 /stop 으로 중단해 주십시오.")
             return
         stop_typing = threading.Event()
+        stop_review = threading.Event()
 
         def typing_loop() -> None:
             while not stop_typing.is_set():
@@ -1166,10 +1952,11 @@ class Bridge:
         t_thread.start()
         started = time.monotonic()
         status_msg_id: int | None = None
-        try:
-            status_msg_id = self.tg.send_text(chat_id, "⏳ 처리 중...")
-        except Exception:
-            status_msg_id = None
+        if not self._is_cancelled():
+            try:
+                status_msg_id = self.tg.send_text(chat_id, "⏳ 처리 중...")
+            except Exception:
+                status_msg_id = None
 
         steps: list[dict[str, Any]] = []
         step_by_idx: dict[int, dict[str, Any]] = {}
@@ -1181,30 +1968,131 @@ class Bridge:
         raw_non_json: list[str] = []
         last_edit = 0.0
         last_rendered = ""
+        edit_lock = threading.Lock()
+        progress_lock = threading.Lock()
+        finalized = False
+        edit_pause_until = 0.0
+        current_review_lines: list[str] = []
+        r_thread: threading.Thread | None = None
 
-        def maybe_edit(header: str = "⏳ 작업 중", force: bool = False) -> None:
-            nonlocal last_edit, last_rendered
+        def maybe_edit(
+            header: str = "⏳ 작업 중",
+            force: bool = False,
+            final: bool = False,
+            is_periodic: bool = False,
+            extra_lines: list[str] | None = None,
+        ) -> None:
+            nonlocal last_edit, last_rendered, finalized, edit_pause_until
             if status_msg_id is None:
                 return
-            now = time.monotonic()
-            if not force and (now - last_edit) < 1.2:
+            if final:
+                with edit_lock:
+                    if finalized:
+                        return
+                    finalized = True
+                    now = time.monotonic()
+                    with progress_lock:
+                        rlines = list(extra_lines) if extra_lines is not None else list(current_review_lines)
+                    text = render_progress_text(
+                        header=header,
+                        steps=steps,
+                        elapsed=now - started,
+                        writing=False,
+                        preview="",
+                        review_lines=rlines,
+                    )
+                    for attempt in range(4):
+                        try:
+                            res = self.tg.edit_text(chat_id, status_msg_id, text)
+                            ra = float(res) if isinstance(res, (int, float)) and not isinstance(res, bool) else None
+                        except Exception as e:
+                            ra = _parse_retry_after(e)
+                            if ra is None:
+                                print(redact(f"[warn] final editMessageText failed: {e}", self.cfg["token"]), file=sys.stderr, flush=True)
+                                break
+                        if ra is None:
+                            last_rendered = text
+                            last_edit = time.monotonic()
+                            break
+                        if attempt >= 3:
+                            break
+                        time.sleep(min(max(ra, 0.0), 60.0))
                 return
-            text = render_progress_text(
-                header=header,
-                steps=steps,
-                elapsed=now - started,
-                writing=writing and not force,
-                preview=delta_buf if (writing and not force) else "",
-            )
-            if text == last_rendered:
+
+            if not edit_lock.acquire(blocking=False):
                 return
-            self.tg.edit_text(chat_id, status_msg_id, text)
-            last_rendered = text
-            last_edit = now
+            try:
+                if finalized:
+                    return
+                now = time.monotonic()
+                if now < edit_pause_until:
+                    return
+                if not force and not is_periodic and (now - last_edit) < self.edit_min_interval_sec:
+                    return
+                with progress_lock:
+                    rlines = list(extra_lines) if extra_lines is not None else list(current_review_lines)
+                text = render_progress_text(
+                    header=header,
+                    steps=steps,
+                    elapsed=now - started,
+                    writing=writing and not force,
+                    preview=delta_buf if (writing and not force) else "",
+                    review_lines=rlines,
+                )
+                if text == last_rendered:
+                    return
+                try:
+                    res = self.tg.edit_text(chat_id, status_msg_id, text)
+                    ra = float(res) if isinstance(res, (int, float)) and not isinstance(res, bool) else None
+                except Exception as e:
+                    ra = _parse_retry_after(e)
+                    if ra is None:
+                        print(redact(f"[warn] editMessageText failed: {e}", self.cfg["token"]), file=sys.stderr, flush=True)
+                        return
+                if ra is not None:
+                    edit_pause_until = time.monotonic() + ra
+                    return
+                last_rendered = text
+                last_edit = time.monotonic()
+            finally:
+                edit_lock.release()
 
         timed_out = False
+        killed_by_bridge = False
+        proc: subprocess.Popen[str] | None = None
+        proc_start: int | None = None
+
+        def collect_final_review_lines(turn_ended: bool = True) -> list[str]:
+            if proc is None or proc_start is None:
+                return []
+            recs = _read_matching_reviews(proc.pid, proc_start, self.review_state_dir)
+            return [
+                ln
+                for ln in (
+                    _format_review_line(
+                        r,
+                        time.time(),
+                        stale_sec=self.review_stale_sec,
+                        turn_ended=turn_ended,
+                        token=self.cfg["token"],
+                    )
+                    for r in recs
+                )
+                if ln
+            ]
+
         try:
-            cmd = self._build_cmd(prompt)
+            if self._is_cancelled():
+                maybe_edit("🛑 중단됨", force=True, final=True)
+                self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+                return
+
+            cmd, cmd_epoch = self._build_cmd_with_epoch(prompt)
+            if self._is_cancelled():
+                maybe_edit("🛑 중단됨", force=True, final=True)
+                self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+                return
+
             proc = subprocess.Popen(
                 cmd,
                 cwd=self.cfg["workdir"],
@@ -1212,14 +2100,30 @@ class Bridge:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 start_new_session=True,
             )
+            proc_start = _get_pid_start(proc.pid)
             with self.lock:
                 self.active_proc = proc
-                self.active_cancelled = False
+                self.active_proc_start = proc_start
+                self.active_preparing = False
+                cancelled_early = self.active_cancelled
+
+            if cancelled_early:
+                self._terminate(proc, root_start=proc_start)
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                maybe_edit("🛑 중단됨", force=True, final=True)
+                self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+                return
 
             def read_stderr() -> None:
+                assert proc is not None
                 if proc.stderr is None:
                     return
                 for line in proc.stderr:
@@ -1230,20 +2134,55 @@ class Bridge:
             err_thread = threading.Thread(target=read_stderr, daemon=True)
             err_thread.start()
 
+            def review_loop() -> None:
+                assert proc is not None
+                while not stop_review.wait(self.review_poll_sec):
+                    recs = _read_matching_reviews(proc.pid, proc_start, self.review_state_dir)
+                    if not recs:
+                        continue
+                    lines = [
+                        ln
+                        for ln in (
+                            _format_review_line(
+                                r,
+                                time.time(),
+                                stale_sec=self.review_stale_sec,
+                                token=self.cfg["token"],
+                            )
+                            for r in recs
+                        )
+                        if ln
+                    ]
+                    if not lines:
+                        continue
+                    with progress_lock:
+                        current_review_lines[:] = lines
+                    maybe_edit("⏳ 작업 중", force=False, is_periodic=True)
+
+            r_thread = threading.Thread(target=review_loop, daemon=True)
+            r_thread.start()
+
+            read_done = threading.Event()
+
             def watchdog() -> None:
                 nonlocal timed_out
-                if proc.poll() is not None:
+                assert proc is not None
+                if read_done.is_set():
                     return
                 timed_out = True
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                self._terminate(proc, root_start=proc_start)
 
-            timer = threading.Timer(self.cfg["timeout_sec"] + 15, watchdog)
+            def release_held_stdout() -> None:
+                # CLI는 끝났는데 남은 자식이 stdout을 쥐고 있으면 제한 시간까지 기다리지 않는다.
+                assert proc is not None
+                proc.wait()
+                if not read_done.wait(self.exit_drain_sec):
+                    self._terminate(proc, root_start=proc_start)
+
+            threading.Thread(target=release_held_stdout, daemon=True).start()
+
+            timer_delay = max(0.05, float(self.cfg["timeout_sec"]) + float(self.watchdog_grace_sec))
+            timer = threading.Timer(timer_delay, watchdog)
             timer.daemon = True
             timer.start()
             try:
@@ -1305,28 +2244,42 @@ class Bridge:
                             cid = res.get("conversation_id")
                             if isinstance(cid, str) and cid.strip():
                                 new_conv_id = cid.strip()
-                proc.wait(timeout=5)
+                read_done.set()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if not timed_out and not self._is_cancelled():
+                        killed_by_bridge = True
+                    self._terminate(proc, root_start=proc_start)
             finally:
+                read_done.set()
                 timer.cancel()
+                stop_review.set()
+                if r_thread is not None:
+                    r_thread.join(timeout=1.0)
                 err_thread.join(timeout=2)
 
-            with self.lock:
-                cancelled = self.active_cancelled
-
+            cancelled = self._is_cancelled()
+            final_rlines = collect_final_review_lines(turn_ended=True)
             elapsed = time.monotonic() - started
             if timed_out:
-                maybe_edit("⏱ 시간 초과", force=True)
+                maybe_edit("⏱ 시간 초과", force=True, final=True, extra_lines=final_rlines)
                 self.tg.send_text(chat_id, f"시간 초과({self.cfg['timeout_sec']}초)로 중단했습니다.")
                 return
             if cancelled:
-                maybe_edit("🛑 중단됨", force=True)
+                maybe_edit("🛑 중단됨", force=True, final=True, extra_lines=final_rlines)
                 self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
                 return
 
+            result_error = _extract_agy_result_error(result_dict)
+            if result_dict is None and not raw_non_json and proc.returncode == 0:
+                result_error = "결과를 받지 못한 채 끝났습니다(답변이 중간에 끊겼을 수 있습니다)."
             if result_dict is not None:
                 reply, res_cid = format_result_dict(result_dict)
                 if res_cid:
                     new_conv_id = res_cid
+                if result_error and reply == f"오류: {result_error}" and delta_buf.strip():
+                    reply = delta_buf.strip()
             elif delta_buf.strip():
                 reply = delta_buf.strip()
             elif raw_non_json:
@@ -1338,25 +2291,46 @@ class Bridge:
 
             if new_conv_id:
                 with self.lock:
-                    self.state["conversation_id"] = new_conv_id
-                    self._save_state()
+                    if self.session_epoch == cmd_epoch:
+                        self.state["conversation_id"] = new_conv_id
+                        self._save_state()
 
-            if proc.returncode != 0 and not reply:
-                maybe_edit(f"⚠️ 오류 (종료 코드 {proc.returncode})", force=True)
-                err_tail = redact("".join(stderr_chunks).strip()[-800:], self.cfg["token"])
-                self.tg.send_text(chat_id, f"agy 종료 코드 {proc.returncode} ({elapsed:.1f}초)\n{err_tail}")
+            rc_error = proc.returncode is not None and proc.returncode != 0 and not killed_by_bridge
+            if result_error or rc_error:
+                header = f"⚠️ 오류 (종료 코드 {proc.returncode})" if (rc_error and not result_error) else "⚠️ 오류"
+                maybe_edit(header, force=True, final=True, extra_lines=final_rlines)
+                reasons: list[str] = []
+                if result_error:
+                    reasons.append(f"agy 오류: {result_error}")
+                if rc_error:
+                    err_tail = "".join(stderr_chunks).strip()[-800:]
+                    rc_msg = f"agy 종료 코드 {proc.returncode} ({elapsed:.1f}초)"
+                    if err_tail:
+                        rc_msg += f"\n{err_tail}"
+                    reasons.append(rc_msg)
+                reason_text = redact("\n".join(reasons), self.cfg["token"])
+                if reply and reply != f"오류: {result_error}":
+                    self.tg.send_markdown(chat_id, reply)
+                    self.tg.send_text(chat_id, f"⚠️ {reason_text}")
+                else:
+                    self.tg.send_text(chat_id, reason_text)
                 return
 
             done_header = f"✅ 완료 (도구 {len(steps)}회)" if steps else "✅ 완료"
-            maybe_edit(done_header, force=True)
+            maybe_edit(done_header, force=True, final=True, extra_lines=final_rlines)
             if not reply:
                 reply = f"(빈 응답, 종료 코드 {proc.returncode}, {elapsed:.1f}초)"
             self.tg.send_markdown(chat_id, reply)
         except Exception as e:
-            maybe_edit("⚠️ 실행 오류", force=True)
+            maybe_edit("⚠️ 실행 오류", force=True, final=True, extra_lines=collect_final_review_lines(turn_ended=True))
             self.tg.send_text(chat_id, redact(f"실행 오류: {e}", self.cfg["token"]))
         finally:
+            if proc is not None and proc.poll() is None:
+                self._terminate(proc, root_start=proc_start)
+            if proc is not None:
+                self._reap_unfinished_reviews(proc.pid, proc_start)
             stop_typing.set()
+            stop_review.set()
             self._release_turn()
 
     def _download_and_run_turn(self, chat_id: int, items: list[dict[str, Any]], caption: str) -> None:
@@ -1365,6 +2339,10 @@ class Bridge:
         errors: list[str] = []
         self.tg.send_typing(chat_id)
         for item in items:
+            if self._is_cancelled():
+                self._release_turn()
+                self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+                return
             try:
                 path, saved_size = self.tg.download_file(
                     file_id=item["file_id"],
@@ -1373,6 +2351,7 @@ class Bridge:
                     preferred_name=item["file_name"],
                     default_ext=item.get("default_ext", ""),
                     expected_size=item.get("file_size"),
+                    cancel_check=self._is_cancelled,
                 )
                 saved.append(
                     {
@@ -1382,8 +2361,17 @@ class Bridge:
                         "saved_size": saved_size,
                     }
                 )
+            except _CancelledError:
+                self._release_turn()
+                self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+                return
             except Exception as e:
                 errors.append(f"{item['file_name']}: {redact(str(e), self.cfg['token'])}")
+
+        if self._is_cancelled():
+            self._release_turn()
+            self.tg.send_text(chat_id, "실행 중이던 요청을 중단했습니다.")
+            return
 
         if not saved:
             self._release_turn()
@@ -1392,7 +2380,10 @@ class Bridge:
             return
 
         if errors:
-            self.tg.send_text(chat_id, "일부 첨부 파일을 받지 못해 나머지 파일만 전달합니다:\n" + "\n".join(errors))
+            try:
+                self.tg.send_text(chat_id, "일부 첨부 파일을 받지 못해 나머지 파일만 전달합니다:\n" + "\n".join(errors))
+            except Exception as e:  # 안내가 실패해도 턴은 이어 간다(여기서 빠져나가면 턴이 풀리지 않는다)
+                print(redact(f"[warn] attachment notice failed: {e}", self.cfg["token"]), file=sys.stderr, flush=True)
 
         prompt = build_attachment_prompt(saved, caption)
         self._run_turn(chat_id, prompt, pre_acquired=True)
@@ -1402,11 +2393,11 @@ class Bridge:
         with self.lock:
             grp = self._media_groups.get(key)
             if grp is None:
-                if self.active_preparing or (self.active_proc is not None and self.active_proc.poll() is None):
+                if self.active_preparing or self.active_proc is not None:
                     busy = True
                 else:
                     busy = False
-                    grp = {"chat_id": chat_id, "items": [], "timer": None}
+                    grp = {"chat_id": chat_id, "items": [], "timer": None, "epoch": self.session_epoch}
                     self._media_groups[key] = grp
             else:
                 busy = False
@@ -1416,7 +2407,7 @@ class Bridge:
                 old_timer = grp.get("timer")
                 if old_timer is not None:
                     old_timer.cancel()
-                timer = threading.Timer(MEDIA_GROUP_DEBOUNCE_SEC, self._flush_media_group, args=(key,))
+                timer = threading.Timer(self.media_group_debounce_sec, self._flush_media_group, args=(key,))
                 timer.daemon = True
                 grp["timer"] = timer
                 timer.start()
@@ -1427,11 +2418,18 @@ class Bridge:
     def _flush_media_group(self, key: str) -> None:
         with self.lock:
             grp = self._media_groups.pop(key, None)
-        if not grp:
-            return
+            if not grp:
+                return
+            if self.active_preparing or self.active_proc is not None:
+                busy = True
+            else:
+                busy = False
+                self.active_preparing = True
+                self.active_cancelled = False
+                self.turn_epoch = grp["epoch"]
         chat_id = grp["chat_id"]
         items = grp["items"]
-        if not self._try_acquire_turn():
+        if busy:
             self.tg.send_text(chat_id, "이전 요청을 처리 중입니다. 완료 후 다시 보내거나 /stop 으로 중단해 주십시오.")
             return
         captions = [it["caption"] for it in items if it.get("caption")]
@@ -1443,21 +2441,38 @@ class Bridge:
         )
         self.worker.start()
 
+    def _run_aux(self, cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> tuple[int, str]:
+        """보조 명령을 돌려 (종료 코드, 출력)을 준다. 시간 초과·브리지 종료 때 자식까지 끝낸다."""
+        proc = subprocess.Popen(
+            cmd,
+            cwd=self.cfg["workdir"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        with self.lock:
+            self._aux_procs.add(proc)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return proc.returncode, out or ""
+        finally:
+            if proc.poll() is None:
+                self._terminate(proc, grace_sec=1.0)
+            with self.lock:
+                self._aux_procs.discard(proc)
+
     def _run_subcommand(self, chat_id: int, subcmd: str, timeout: int = 30) -> None:
         self.tg.send_typing(chat_id)
         try:
-            proc = subprocess.run(
-                [self.cfg["node_bin"], self.cfg["agy_bin"], subcmd],
-                cwd=self.cfg["workdir"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-            )
-            cleaned = clean_cli_output(proc.stdout or "")
-            if proc.returncode != 0 and not cleaned:
-                self.tg.send_text(chat_id, f"agy {subcmd} 실패 (종료 코드 {proc.returncode})")
+            rc, out = self._run_aux([self.cfg["node_bin"], self.cfg["agy_bin"], subcmd], timeout)
+            cleaned = clean_cli_output(out)
+            if rc != 0 and not cleaned:
+                self.tg.send_text(chat_id, f"agy {subcmd} 실패 (종료 코드 {rc})")
                 return
             self.tg.send_text(chat_id, redact(cleaned or "(출력 없음)", self.cfg["token"]))
         except subprocess.TimeoutExpired:
@@ -1514,6 +2529,7 @@ class Bridge:
 
         if cmd == "/new":
             with self.lock:
+                self.session_epoch += 1
                 self.state["conversation_id"] = None
                 self._save_state()
             self.tg.send_text(chat_id, "새 대화를 시작할 준비가 되었습니다.")
@@ -1521,14 +2537,19 @@ class Bridge:
 
         if cmd == "/status":
             with self.lock:
-                busy = self.active_proc is not None and self.active_proc.poll() is None
+                if self.active_proc is not None and self.active_proc.poll() is None:
+                    status_label = "실행 중"
+                elif self.active_preparing:
+                    status_label = "준비 중"
+                else:
+                    status_label = "대기 중"
                 conv = self.state.get("conversation_id") or "(없음)"
                 model = self.state.get("model") or "(기본값)"
                 effort = self.state.get("effort") or "(기본값)"
                 mode = self.state.get("mode") or "(기본값)"
             self.tg.send_text(
                 chat_id,
-                f"상태: {'실행 중' if busy else '대기 중'}\n"
+                f"상태: {status_label}\n"
                 f"세션 ID: {conv}\n"
                 f"모델: {model}\n"
                 f"추론 강도: {effort}\n"
@@ -1548,6 +2569,9 @@ class Bridge:
         if cmd == "/model":
             if not arg:
                 self.tg.send_text(chat_id, f"현재 모델: {self.state.get('model') or '(기본값)'}\n예: /model reset")
+                return
+            if arg.lower() != "reset" and (arg.startswith("-") or any(ch.isspace() for ch in arg)):
+                self.tg.send_text(chat_id, "모델 이름은 '-'로 시작하거나 공백을 포함할 수 없습니다.")
                 return
             with self.lock:
                 self.state["model"] = "" if arg.lower() == "reset" else arg
@@ -1587,9 +2611,11 @@ class Bridge:
         msg = upd.get("message") or upd.get("edited_message")
         if not isinstance(msg, dict):
             return
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private":
+            return
         sender = msg.get("from") or {}
         uid = sender.get("id")
-        chat = msg.get("chat") or {}
         chat_id = chat.get("id")
         if not isinstance(uid, int) or not isinstance(chat_id, int):
             return
@@ -1629,49 +2655,99 @@ class Bridge:
 
         self.tg.send_text(chat_id, "현재 지원 형식: 텍스트, 사진, 문서(파일), 음성, 오디오, 동영상 (20MB 이하)")
 
+    def _acquire_instance_lock(self) -> Any:
+        lock_path = self.state_path.with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            raise RuntimeError(f"이미 다른 브릿지 인스턴스가 실행 중입니다 (lock: {lock_path})")
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        return fh
+
     def run(self) -> None:
-        def on_signal(signum: int, _frame: Any) -> None:
-            print(f"[info] signal {signum} received, shutting down", flush=True)
+        lock_fh = self._acquire_instance_lock()
+
+        def on_signal(_signum: int, _frame: Any) -> None:
             self.running = False
+
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, on_signal)
+            signal.signal(signal.SIGTERM, on_signal)
+            if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup으로 띄웠으면 그대로 무시한다
+                signal.signal(signal.SIGHUP, on_signal)
+
+        try:
+            me = self.tg.call("getMe", http_timeout=15)
+            username = (me.get("result") or {}).get("username", "unknown")
+            self._register_commands()
+            print(f"[info] started bot=@{username} allowed_count={len(self.cfg['allowed_ids'])} mode={self.state.get('mode')}", flush=True)
+
+            def poll_loop() -> None:
+                while self.running:
+                    try:
+                        resp = self.tg.call(
+                            "getUpdates",
+                            {
+                                "offset": int(self.state.get("offset", 0)),
+                                "timeout": 30,
+                                "allowed_updates": ["message"],
+                            },
+                            http_timeout=45,
+                        )
+                        if not self.running:
+                            break
+                        for upd in resp.get("result") or []:
+                            if not self.running:
+                                break
+                            upd_id = upd.get("update_id")
+                            if isinstance(upd_id, int):
+                                with self.lock:
+                                    self.state["offset"] = max(int(self.state.get("offset", 0)), upd_id + 1)
+                                    self._save_state()
+                            self._handle_update(upd)
+                    except Exception as e:
+                        if not self.running:
+                            break
+                        print(redact(f"[warn] poll error: {e}", self.cfg["token"]), file=sys.stderr, flush=True)
+                        deadline = time.monotonic() + 3.0
+                        while self.running and time.monotonic() < deadline:
+                            time.sleep(0.1)
+
+            poll_thread = threading.Thread(target=poll_loop, daemon=True)
+            poll_thread.start()
+            while self.running:
+                time.sleep(0.5)
+        finally:
+            self.running = False
+            print("[info] shutting down", flush=True)
+            shutdown_deadline = time.monotonic() + self.shutdown_wait_sec
             with self.lock:
-                for grp in self._media_groups.values():
-                    t = grp.get("timer")
-                    if t is not None:
-                        t.cancel()
-                self._media_groups.clear()
-            self._stop_active()
-
-        signal.signal(signal.SIGINT, on_signal)
-        signal.signal(signal.SIGTERM, on_signal)
-
-        me = self.tg.call("getMe", http_timeout=15)
-        username = (me.get("result") or {}).get("username", "unknown")
-        self._register_commands()
-        print(f"[info] started bot=@{username} allowed_count={len(self.cfg['allowed_ids'])} mode={self.state.get('mode')}", flush=True)
-
-        while self.running:
+                aux = list(self._aux_procs)
+            for p in aux:
+                self._terminate(p, grace_sec=1.0)
+            self._stop_active(sync=True)
+            worker = self.worker
+            if worker is not None and worker.is_alive():
+                rem = max(0.1, shutdown_deadline - time.monotonic())
+                worker.join(timeout=rem)
             try:
-                resp = self.tg.call(
-                    "getUpdates",
-                    {
-                        "offset": int(self.state.get("offset", 0)),
-                        "timeout": 30,
-                        "allowed_updates": ["message"],
-                    },
-                    http_timeout=45,
-                )
-                for upd in resp.get("result") or []:
-                    upd_id = upd.get("update_id")
-                    if isinstance(upd_id, int):
-                        with self.lock:
-                            self.state["offset"] = max(int(self.state.get("offset", 0)), upd_id + 1)
-                            self._save_state()
-                    self._handle_update(upd)
-            except Exception as e:
-                if not self.running:
-                    break
-                print(redact(f"[warn] poll error: {e}", self.cfg["token"]), file=sys.stderr, flush=True)
-                time.sleep(3)
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
 
 
 def main(argv: list[str]) -> int:
@@ -1705,7 +2781,11 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
-    Bridge(cfg).run()
+    try:
+        Bridge(cfg).run()
+    except RuntimeError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1723,3 +2803,6 @@ if __name__ == "__main__":
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | 마크다운 표를 전체 카드형(하위 줄 ▸ 표시·짧은 행 한 줄 압축)으로 통일
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | 카드형 표에서 여러 줄 항목 사이에 빈 줄 1개 추가
 # gemini-edited: 2026-12-30 | Gemini Helium (High) | send_text·edit_text에 disable_web_page_preview 추가(.json URL 미리보기 카드 방지)
+# gemini-edited: 2026-12-30 | Gemini Helium (High) | PLAN A-F·H, 리뷰 상태·진행 메시지 락·429·flock·result 오류 처리 반영
+# claude-edited: 2026-12-30 | 독립 검토에서 나온 결함 수정
+# claude-verified: 2026-12-30 | 변경 구간 diff 전체 읽기, 단위 시험(n100·Termux) — 화면 표시는 별도 확인
